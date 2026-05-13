@@ -28,6 +28,22 @@ fn parse_args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!("Usage: ftx1-ctl [--config <path>] [--mock]");
+                println!();
+                println!("Options:");
+                println!("  -c, --config <path>   Path to config file");
+                println!("      --mock            Run without an FTX-1 (no-op radio ops)");
+                println!("  -h, --help            Show this help");
+                println!("  -V, --version         Show version");
+                println!();
+                println!("{}", env!("CARGO_PKG_REPOSITORY"));
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!(
+                    "ftx1-ctl {}\n{}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_REPOSITORY"),
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -68,9 +84,6 @@ async fn run() -> anyhow::Result<()> {
             .await
             .with_context(|| format!("opening serial port {}", cfg.port))?
     };
-    // Seed the radio with the configured base frequency so the user has a
-    // known starting point regardless of where the radio knob was left.
-    radio.set_freq(cfg.base_hz).await?;
 
     app::run(cfg, radio, path, args.mock).await
 }

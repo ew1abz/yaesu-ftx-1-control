@@ -6,6 +6,7 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.85"
 version = "0.1.0"
+repository = "https://github.com/ew1abz/yaesu-ftx-1-control"
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }

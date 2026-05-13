@@ -2,26 +2,39 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use tui_big_text::{BigText, PixelSize};
 
 use crate::app::{App, ClarPrompt, FreqPrompt, Prompt, VfoSaveStep};
 
 pub fn render(f: &mut Frame, app: &App) {
+    // BigText at Quadrant pixel size renders each glyph as 4 cols × 4 rows
+    // (per tui-big-text: 2 pixels/cell horizontally × 4-cell-tall glyphs).
+    // An 11-char VHF freq like "470.000.000" is 44 cols; plus a 5-col
+    // label that's 49 cols per pane → 98 inner + 2 border = 100 outer
+    // for two panes side-by-side. Below that, stack instead.
+    let wide = f.area().width >= 100;
+    let status_h: u16 = if wide { 7 } else { 11 };
+    // The hint section soft-wraps at the current width, so its height is
+    // a function of the terminal width. Ask the Paragraph how many rows
+    // it actually needs and size the layout slot to match.
+    let hints = build_hints();
+    let hint_h = hints.line_count(f.area().width).max(1) as u16;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // status
-            Constraint::Length(3),  // clarifier
-            Constraint::Length(11), // freqs
-            Constraint::Min(1),     // spacer / room for hints
-            Constraint::Length(2),  // hints (two lines)
+            Constraint::Length(status_h), // status (main + sub freq)
+            Constraint::Length(3),        // clarifier
+            Constraint::Length(11),       // freqs
+            Constraint::Min(0),           // spacer
+            Constraint::Length(hint_h),   // hints (width-adaptive)
         ])
         .split(f.area());
 
-    render_status(f, chunks[0], app);
+    render_status(f, chunks[0], app, wide);
     render_clarifier(f, chunks[1], app);
     render_freqs(f, chunks[2], app);
-    render_hints(f, chunks[4]);
+    f.render_widget(hints, chunks[4]);
 
     if let Some(prompt) = app.prompt.as_ref() {
         match prompt {
@@ -34,25 +47,72 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 }
 
-fn render_status(f: &mut Frame, area: Rect, app: &App) {
-    let polled_freq = app
+fn render_status(f: &mut Frame, area: Rect, app: &App, wide: bool) {
+    let mut title_spans = vec![Span::raw(format!(
+        " Yaesu FTX-1 v{} — {} ",
+        env!("CARGO_PKG_VERSION"),
+        app.cfg.port,
+    ))];
+    if app.mock {
+        title_spans.push(Span::styled(
+            "[MOCK] ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(title_spans));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    // Big numbers are the radio's polled frequencies. Before the first
+    // poll lands we show a dash so the operator can't mistake the local
+    // optimistic value for the real radio state.
+    let main_text = app
         .last_status
-        .map(|s| format_freq_hz(s.frequency_hz))
+        .map(|s| format_freq_digits(s.frequency_hz))
         .unwrap_or_else(|| "—".into());
+    let sub_text = app
+        .last_sub_status
+        .map(|s| format_freq_digits(s.frequency_hz))
+        .unwrap_or_else(|| "—".into());
+
+    let status_line_area = if wide {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(4), Constraint::Length(1)])
+            .split(inner);
+        let halves = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(rows[0]);
+        render_freq_pane(f, halves[0], "MAIN", &main_text, Color::Yellow);
+        render_freq_pane(f, halves[1], "SUB", &sub_text, Color::Cyan);
+        rows[1]
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Length(4),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        render_freq_pane(f, rows[0], "MAIN", &main_text, Color::Yellow);
+        render_freq_pane(f, rows[1], "SUB", &sub_text, Color::Cyan);
+        rows[2]
+    };
+
     let drift = app.last_status.map(|s| {
         let a = app.current_freq as i64;
         let b = s.frequency_hz as i64;
         (a - b).abs()
     });
     let mut spans = vec![
-        Span::styled(
-            format!("  {}  ", format_freq_hz(app.current_freq)),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("│  radio: "),
-        Span::raw(polled_freq),
+        Span::raw("  local: "),
+        Span::raw(format_freq_hz(app.current_freq)),
     ];
     // A non-zero drift means the radio hasn't yet caught up with the last
     // `FA` write, or the user just turned the physical knob. The next poll
@@ -65,7 +125,6 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
         ));
     }
-
     if let Some(toast) = app.toast.as_ref()
         && std::time::Instant::now() < toast.expires_at
     {
@@ -80,20 +139,24 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
+    f.render_widget(Paragraph::new(Line::from(spans)), status_line_area);
+}
 
-    let mut title_spans = vec![Span::raw(format!(" ftx1-ctl — {} ", app.cfg.port))];
-    if app.mock {
-        title_spans.push(Span::styled(
-            "[MOCK] ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Line::from(title_spans));
-    f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+fn render_freq_pane(f: &mut Frame, area: Rect, label: &str, freq_text: &str, color: Color) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(5), Constraint::Min(0)])
+        .split(area);
+    f.render_widget(
+        Paragraph::new(label).style(Style::default().fg(Color::DarkGray)),
+        cols[0],
+    );
+    let big = BigText::builder()
+        .pixel_size(PixelSize::Quadrant)
+        .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+        .lines(vec![Line::from(freq_text.to_string())])
+        .build();
+    f.render_widget(big, cols[1]);
 }
 
 fn render_clarifier(f: &mut Frame, area: Rect, app: &App) {
@@ -159,7 +222,7 @@ fn render_freqs(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_hints(f: &mut Frame, area: Rect) {
+fn build_hints() -> Paragraph<'static> {
     let style = Style::default().fg(Color::DarkGray);
     let lines = vec![
         Line::from(Span::styled(
@@ -167,11 +230,11 @@ fn render_hints(f: &mut Frame, area: Rect) {
             style,
         )),
         Line::from(Span::styled(
-            "  clar:  =/- ±10   ]/[ ±100              R/T toggle   C offset   Z zero        Q quit",
+            "  clar:  =/- ±10   ]/[ ±100  R/T toggle   C offset   Z zero        Q quit",
             style,
         )),
     ];
-    f.render_widget(Paragraph::new(lines), area);
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 fn render_freq_prompt(f: &mut Frame, prompt: &FreqPrompt) {
@@ -318,8 +381,8 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-/// Format `hz` as `"14.074.000 Hz"` with `.` thousand separators.
-pub fn format_freq_hz(hz: u32) -> String {
+/// Format `hz` as `"14.074.000"` with `.` thousand separators (no unit).
+pub fn format_freq_digits(hz: u32) -> String {
     let s = hz.to_string();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -332,8 +395,12 @@ pub fn format_freq_hz(hz: u32) -> String {
         out.push_str(std::str::from_utf8(&bytes[i..i + 3]).unwrap());
         i += 3;
     }
-    out.push_str(" Hz");
     out
+}
+
+/// Same as [`format_freq_digits`] but with a trailing `" Hz"` suffix.
+pub fn format_freq_hz(hz: u32) -> String {
+    format!("{} Hz", format_freq_digits(hz))
 }
 
 #[cfg(test)]

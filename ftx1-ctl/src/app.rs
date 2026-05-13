@@ -30,6 +30,8 @@ pub struct App {
     pub current_freq: u32,
     /// Last full status from the radio. `None` until the first poll lands.
     pub last_status: Option<Status>,
+    /// Last sub-VFO status (from `OI;`). `None` until the first poll lands.
+    pub last_sub_status: Option<Status>,
     pub radio: Arc<Radio>,
     pub events_to_self: mpsc::Sender<AppEvent>,
     pub prompt: Option<Prompt>,
@@ -69,7 +71,7 @@ pub struct ClarPrompt {
 
 #[derive(Debug)]
 pub enum AppEvent {
-    Status(Status),
+    Statuses { main: Status, sub: Status },
     PollError(String),
     OpError(String),
 }
@@ -85,6 +87,7 @@ pub async fn run(
     let mut app = App {
         current_freq: cfg.base_hz,
         last_status: None,
+        last_sub_status: None,
         cfg,
         radio: Arc::new(radio),
         events_to_self: tx_app.clone(),
@@ -123,17 +126,18 @@ fn spawn_poller(radio: Arc<Radio>, tx: mpsc::Sender<AppEvent>) -> tokio::task::J
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            match radio.read_status().await {
-                Ok(s) => {
-                    if tx.send(AppEvent::Status(s)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    if tx.send(AppEvent::PollError(e.to_string())).await.is_err() {
-                        return;
-                    }
-                }
+            let result = async {
+                let main = radio.read_status().await?;
+                let sub = radio.read_sub_status().await?;
+                Ok::<_, ftx1::Error>((main, sub))
+            }
+            .await;
+            let evt = match result {
+                Ok((main, sub)) => AppEvent::Statuses { main, sub },
+                Err(e) => AppEvent::PollError(e.to_string()),
+            };
+            if tx.send(evt).await.is_err() {
+                return;
             }
         }
     })
@@ -469,16 +473,17 @@ fn push_toast(app: &mut App, message: String, error: bool, secs: u64) {
 
 fn handle_internal_event(app: &mut App, evt: AppEvent) {
     match evt {
-        AppEvent::Status(s) => {
+        AppEvent::Statuses { main, sub } => {
             // The poll is the source of truth for clarifier state and for
             // the radio's freq when nothing local is in flight. We don't
             // overwrite `current_freq` here — the user's last keypress is
             // what they expect to see — but on the very first poll we
             // adopt it so the display matches the radio at startup.
             if app.last_status.is_none() {
-                app.current_freq = s.frequency_hz;
+                app.current_freq = main.frequency_hz;
             }
-            app.last_status = Some(s);
+            app.last_status = Some(main);
+            app.last_sub_status = Some(sub);
         }
         AppEvent::PollError(msg) => {
             push_toast(app, format!("poll: {msg}"), true, 5);

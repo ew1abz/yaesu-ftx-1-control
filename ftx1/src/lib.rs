@@ -3,8 +3,9 @@
 //! Speaks the FTX-1 CAT serial protocol (ASCII commands terminated by `;`)
 //! over a serial port. Only the commands needed by `ftx1-ctl` are
 //! implemented: `ID` (radio validation), `FA` (VFO-A frequency set), `IF`
-//! (one-shot status read: freq + clarifier dir/offset + RX/TX clar on/off),
-//! and `CF` (clarifier on/off + offset).
+//! (one-shot status read for the main VFO: freq + clarifier dir/offset +
+//! RX/TX clar on/off), `OI` (same payload for the sub VFO), and `CF`
+//! (clarifier on/off + offset).
 //!
 //! The synchronous `serialport` crate is wrapped in `tokio::task::spawn_blocking`
 //! to keep the public API async without pulling in an async serial stack.
@@ -42,8 +43,9 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Snapshot of the radio's main-side VFO and clarifier state, decoded from
-/// a single `IF;` query. We expose only the fields the TUI needs.
+/// Snapshot of a single-VFO state, decoded from an `IF;` (main) or `OI;`
+/// (sub) query. The two replies share the same 27-byte payload layout, so
+/// they share this struct. We expose only the fields the TUI needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Status {
     pub frequency_hz: u32,
@@ -66,17 +68,20 @@ pub enum Radio {
 #[derive(Debug, Clone)]
 pub struct MockState {
     pub status: Status,
+    pub sub_status: Status,
 }
 
 impl Default for MockState {
     fn default() -> Self {
+        let blank = Status {
+            frequency_hz: 0,
+            clarifier_offset_hz: 0,
+            rx_clarifier_on: false,
+            tx_clarifier_on: false,
+        };
         Self {
-            status: Status {
-                frequency_hz: 14_074_000,
-                clarifier_offset_hz: 0,
-                rx_clarifier_on: false,
-                tx_clarifier_on: false,
-            },
+            status: Status { frequency_hz: 14_074_000, ..blank },
+            sub_status: Status { frequency_hz: 7_074_000, ..blank },
         }
     }
 }
@@ -129,14 +134,28 @@ impl Radio {
         }
     }
 
-    /// Send `IF;` and decode the 27-byte payload into a [`Status`].
+    /// Send `IF;` and decode the 27-byte payload into a [`Status`] for the
+    /// main VFO.
     pub async fn read_status(&self) -> Result<Status> {
         match self {
             Radio::Real(_) => {
                 let reply = self.query(b"IF;").await?;
-                parse_if(&reply)
+                parse_status_reply(&reply, b"IF")
             }
             Radio::Mock(state) => Ok(state.lock().expect("mock state poisoned").status),
+        }
+    }
+
+    /// Send `OI;` and decode the 27-byte payload into a [`Status`] for the
+    /// sub VFO. The payload is structurally identical to `IF;`, only the
+    /// prefix differs.
+    pub async fn read_sub_status(&self) -> Result<Status> {
+        match self {
+            Radio::Real(_) => {
+                let reply = self.query(b"OI;").await?;
+                parse_status_reply(&reply, b"OI")
+            }
+            Radio::Mock(state) => Ok(state.lock().expect("mock state poisoned").sub_status),
         }
     }
 
@@ -256,35 +275,35 @@ fn parse_id(buf: &[u8]) -> Result<u16> {
         .ok_or(Error::Protocol("ID payload is not numeric"))
 }
 
-/// Decode an `IF;` reply. Layout (30 bytes total):
-/// `IF` + 5(ch) + 9(freq) + 1(±) + 4(clar) + 1(RX) + 1(TX) + 1(mode)
+/// Decode an `IF;` or `OI;` reply. Layout (30 bytes total):
+/// `<prefix>` + 5(ch) + 9(freq) + 1(±) + 4(clar) + 1(RX) + 1(TX) + 1(mode)
 ///      + 1(chType) + 1(SQL) + 2(00) + 1(shift) + `;`.
-fn parse_if(buf: &[u8]) -> Result<Status> {
-    if buf.len() != 30 || &buf[..2] != b"IF" || buf[29] != b';' {
-        return Err(Error::Protocol("IF reply has wrong shape"));
+fn parse_status_reply(buf: &[u8], prefix: &[u8; 2]) -> Result<Status> {
+    if buf.len() != 30 || &buf[..2] != prefix || buf[29] != b';' {
+        return Err(Error::Protocol("status reply has wrong shape"));
     }
     let freq = std::str::from_utf8(&buf[7..16])
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
-        .ok_or(Error::Protocol("IF frequency is not numeric"))?;
+        .ok_or(Error::Protocol("status frequency is not numeric"))?;
     let sign = match buf[16] {
         b'+' => 1i16,
         b'-' => -1i16,
-        _ => return Err(Error::Protocol("IF clarifier direction is not +/-")),
+        _ => return Err(Error::Protocol("status clarifier direction is not +/-")),
     };
     let mag = std::str::from_utf8(&buf[17..21])
         .ok()
         .and_then(|s| s.parse::<i16>().ok())
-        .ok_or(Error::Protocol("IF clarifier offset is not numeric"))?;
+        .ok_or(Error::Protocol("status clarifier offset is not numeric"))?;
     let rx_on = match buf[21] {
         b'0' => false,
         b'1' => true,
-        _ => return Err(Error::Protocol("IF RX-clarifier flag invalid")),
+        _ => return Err(Error::Protocol("status RX-clarifier flag invalid")),
     };
     let tx_on = match buf[22] {
         b'0' => false,
         b'1' => true,
-        _ => return Err(Error::Protocol("IF TX-clarifier flag invalid")),
+        _ => return Err(Error::Protocol("status TX-clarifier flag invalid")),
     };
     Ok(Status {
         frequency_hz: freq,
@@ -317,7 +336,7 @@ mod tests {
         // RX on, TX off, mode 2 (USB), chType 0, SQL 0, P9 00, shift 0, ';'.
         let reply = b"IF00000014074000-050010200000;";
         assert_eq!(reply.len(), 30);
-        let s = parse_if(reply).unwrap();
+        let s = parse_status_reply(reply, b"IF").unwrap();
         assert_eq!(s.frequency_hz, 14_074_000);
         assert_eq!(s.clarifier_offset_hz, -500);
         assert!(s.rx_clarifier_on);
@@ -328,7 +347,7 @@ mod tests {
     fn parse_if_handles_positive_offset_and_both_clar_on() {
         let reply = b"IF00000007050000+099011200000;";
         assert_eq!(reply.len(), 30);
-        let s = parse_if(reply).unwrap();
+        let s = parse_status_reply(reply, b"IF").unwrap();
         assert_eq!(s.frequency_hz, 7_050_000);
         assert_eq!(s.clarifier_offset_hz, 990);
         assert!(s.rx_clarifier_on);
@@ -337,8 +356,27 @@ mod tests {
 
     #[test]
     fn parse_if_rejects_wrong_length() {
-        assert!(parse_if(b"IF;").is_err());
-        assert!(parse_if(b"IF00000014074000+0000002120000;X").is_err());
+        assert!(parse_status_reply(b"IF;", b"IF").is_err());
+        assert!(parse_status_reply(b"IF00000014074000+0000002120000;X", b"IF").is_err());
+    }
+
+    #[test]
+    fn parse_oi_extracts_sub_freq() {
+        // Same payload shape as IF; only the prefix differs.
+        let reply = b"OI00000007074000+000000200000;";
+        assert_eq!(reply.len(), 30);
+        let s = parse_status_reply(reply, b"OI").unwrap();
+        assert_eq!(s.frequency_hz, 7_074_000);
+        // An IF-prefixed parse must reject this reply so a swapped reply
+        // can't be silently misread.
+        assert!(parse_status_reply(reply, b"IF").is_err());
+    }
+
+    #[tokio::test]
+    async fn mock_read_sub_status_returns_default_sub_freq() {
+        let r = Radio::mock();
+        let s = r.read_sub_status().await.unwrap();
+        assert_eq!(s.frequency_hz, 7_074_000);
     }
 
     #[tokio::test]
