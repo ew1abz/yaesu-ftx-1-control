@@ -14,7 +14,7 @@ pub fn render(f: &mut Frame, app: &App) {
             Constraint::Length(3),  // clarifier
             Constraint::Length(11), // freqs
             Constraint::Min(1),     // spacer / room for hints
-            Constraint::Length(1),  // hints
+            Constraint::Length(2),  // hints (two lines)
         ])
         .split(f.area());
 
@@ -160,11 +160,18 @@ fn render_freqs(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_hints(f: &mut Frame, area: Rect) {
-    let line = Line::from(Span::styled(
-        "  ↑/↓ ±100  ←/→ ±1k  PgUp/Dn ±10k   G goto  V save   ^1-^9 recall   R/T clar  C offset  Z zero   Q quit",
-        Style::default().fg(Color::DarkGray),
-    ));
-    f.render_widget(Paragraph::new(line), area);
+    let style = Style::default().fg(Color::DarkGray);
+    let lines = vec![
+        Line::from(Span::styled(
+            "  freq:  ↑/↓ ±100  ←/→ ±1k  PgUp/Dn ±10k   G goto   V save   ^1-^9 recall",
+            style,
+        )),
+        Line::from(Span::styled(
+            "  clar:  =/- ±10   ]/[ ±100              R/T toggle   C offset   Z zero        Q quit",
+            style,
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_freq_prompt(f: &mut Frame, prompt: &FreqPrompt) {

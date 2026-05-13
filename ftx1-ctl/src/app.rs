@@ -219,6 +219,10 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
         KeyCode::Char('r') | KeyCode::Char('R') => toggle_rx_clarifier(app),
         KeyCode::Char('t') | KeyCode::Char('T') => toggle_tx_clarifier(app),
         KeyCode::Char('z') | KeyCode::Char('Z') => apply_clar_offset(app, 0),
+        KeyCode::Char('=') | KeyCode::Char('+') => step_clar_offset(app, 10),
+        KeyCode::Char('-') | KeyCode::Char('_') => step_clar_offset(app, -10),
+        KeyCode::Char(']') | KeyCode::Char('}') => step_clar_offset(app, 100),
+        KeyCode::Char('[') | KeyCode::Char('{') => step_clar_offset(app, -100),
         KeyCode::Up => step_freq(app, 100),
         KeyCode::Down => step_freq(app, -100),
         KeyCode::Right => step_freq(app, 1_000),
@@ -388,6 +392,19 @@ fn step_freq(app: &mut App, delta_hz: i32) {
     let new = (app.current_freq as i64 + delta_hz as i64)
         .clamp(FREQ_MIN_HZ as i64, FREQ_MAX_HZ as i64) as u32;
     apply_freq(app, new);
+}
+
+fn step_clar_offset(app: &mut App, delta_hz: i16) {
+    // Step from the polled state, not from a locally-tracked copy: clarifier
+    // offset is short-lived and the radio is authoritative. Falls back to 0
+    // before the first poll has landed.
+    let cur = app
+        .last_status
+        .map(|s| s.clarifier_offset_hz)
+        .unwrap_or(0);
+    let max = CLAR_OFFSET_ABS_MAX_HZ as i32;
+    let new = (cur as i32 + delta_hz as i32).clamp(-max, max) as i16;
+    apply_clar_offset(app, new);
 }
 
 fn apply_freq(app: &mut App, hz: u32) {
